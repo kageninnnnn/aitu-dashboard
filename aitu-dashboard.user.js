@@ -491,7 +491,15 @@
   }
 
   async function browserFetch(path, opts) {
-    const res = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts || {}));
+    let res;
+    try {
+      res = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts || {}));
+    } catch (e) {
+      // An expired session redirects to the Microsoft login page on another origin; fetch then
+      // fails with a bare network error. While the phone is online, treat that as "logged out".
+      if (navigator.onLine !== false) throw new NotLoggedIn();
+      throw e;
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status} ${path}`);
     return { url: res.url, text: await res.text() };
   }
@@ -741,7 +749,7 @@
     function viewToday() {
       const d = state.data;
       const now = new Date();
-      const today = d ? d.today.filter((s) => sameDay(s.start, now)) : [];
+      const today = allSessions().filter((s) => sameDay(s.start, now)).sort((a, b) => a.start - b.start);
       const upcoming = d ? allSessions().filter((s) => s.start > now && !sameDay(s.start, now))
         .sort((a, b) => a.start - b.start) : [];
       const item = (s) => {
@@ -820,8 +828,12 @@
     function render() {
       if (!root) return;
       let body;
+      const loginBanner = '<div class="card">Сессия LMS закончилась, ниже прошлые данные.'
+        + '<a class="btn" href="/login/index.php">Войти в LMS</a></div>';
       if (state.settings) body = viewSettings();
-      else if (state.notLoggedIn) {
+      else if (state.notLoggedIn && state.data) {
+        body = loginBanner + (state.tab === 'today' ? viewToday() : state.tab === 'att' ? viewAttendance() : viewGrades());
+      } else if (state.notLoggedIn) {
         body = `<div class="center">Сессия LMS закончилась.<a class="btn" href="/login/index.php">Войти в LMS</a>
           <div class="muted" style="margin-top:10px">После входа снова открой иконку AITU.</div></div>`;
       } else if (!state.data) {

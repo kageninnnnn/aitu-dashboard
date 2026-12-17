@@ -15,7 +15,7 @@ const AJAX = JSON.stringify([{ error: false, data: { courses: [
   { id: 202, fullname: 'Philosophy' },
 ], nextoffset: 2 } }]);
 
-function start({ loggedIn = true } = {}) {
+function start({ loggedIn = true, loginRedirect = '/login/index.php' } = {}) {
   const routes = {
     '/my/': MY,
     '/lib/ajax/service.php': AJAX,
@@ -28,7 +28,7 @@ function start({ loggedIn = true } = {}) {
   };
   const server = http.createServer((req, res) => {
     if (!loggedIn && !req.url.startsWith('/login/')) {
-      res.writeHead(303, { Location: '/login/index.php' });
+      res.writeHead(303, { Location: loginRedirect });
       return res.end();
     }
     const key = Object.keys(routes).find((k) => req.url.startsWith(k));

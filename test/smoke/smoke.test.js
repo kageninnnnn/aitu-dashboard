@@ -77,3 +77,62 @@ test('logged out shows login prompt', async () => {
     server.close();
   }
 });
+
+const http = require('node:http');
+
+function cachedDashboard() {
+  const start = new Date(2026, 11, 1, 9, 0);
+  return {
+    updatedAt: new Date(2026, 10, 30, 20, 0).toISOString(),
+    today: [],
+    courses: [{ id: 101, name: 'Algorithms and Data Structures', grade: '78.50', attendance: {
+      sessions: [{ start: start.toISOString(), end: new Date(2026, 11, 1, 10, 50).toISOString(), description: 'Lecture 1 Intro',
+        type: 'lecture', status: null, points: null, maxPoints: 2, taken: false }],
+      summary: null, stats: null, error: null } }],
+  };
+}
+
+async function openWithCache(server) {
+  const browser = await chromium.launch();
+  const page = await browser.newPage();
+  await page.clock.setFixedTime(NOW);
+  const cache = JSON.stringify(JSON.stringify(cachedDashboard()));
+  await page.addInitScript(`localStorage.setItem('aitu.dashboard', ${cache});
+    window.__AITU_TEST_HOST__ = '127.0.0.1';\n${SCRIPT}`);
+  await page.route('**/my/', (route, req) => req.resourceType() === 'document'
+    ? route.fulfill({ contentType: 'text/html', body: '<html><body>LMS</body></html>' })
+    : route.continue());
+  await page.goto(`http://127.0.0.1:${server.address().port}/my/#aitu`);
+  return { browser, page };
+}
+
+test('cached data from yesterday still shows today\'s classes when refresh fails', async () => {
+  const server = await start({ loggedIn: false });
+  const { browser, page } = await openWithCache(server);
+  try {
+    const panel = page.locator('#aitu-root');
+    await panel.getByText('Войти в LMS').waitFor({ timeout: 5000 });
+    assert.ok(await panel.getByText('Lecture 1 Intro').isVisible());
+  } finally {
+    await browser.close();
+    server.close();
+  }
+});
+
+test('redirect to Microsoft login (cross-origin) shows login prompt over cached data', async () => {
+  const other = await new Promise((resolve) => {
+    const s = http.createServer((req, res) => res.end('<html>microsoft</html>'));
+    s.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const server = await start({ loggedIn: false, loginRedirect: `http://localhost:${other.address().port}/oauth2/authorize` });
+  const { browser, page } = await openWithCache(server);
+  try {
+    const panel = page.locator('#aitu-root');
+    await panel.getByText('Войти в LMS').waitFor({ timeout: 5000 });
+    assert.ok(await panel.getByText('Lecture 1 Intro').isVisible());
+  } finally {
+    await browser.close();
+    server.close();
+    other.close();
+  }
+});
