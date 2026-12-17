@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AITU Dashboard
 // @namespace    https://github.com/kageninnnnn/aitu-dashboard
-// @version      0.1.0
+// @version      0.2.0
 // @description  Пары на сегодня, аттенданс и оценки из lms.astanait.edu.kz на одном экране
 // @match        https://lms.astanait.edu.kz/*
 // @run-at       document-end
@@ -395,6 +395,155 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Term schedule (imported once from the user's Google Calendar via a link)
+  // ---------------------------------------------------------------------------
+
+  const DAY_MS = 86400000;
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const ymd = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const sum = (a) => a.reduce((x, y) => x + y, 0);
+  const avg = (a) => sum(a) / a.length;
+  const SCHED_TYPE = { L: 'lecture', P: 'practice', B: 'lab', O: 'other' };
+
+  function b64urlEncode(str) {
+    let bin = '';
+    new TextEncoder().encode(str).forEach((b) => { bin += String.fromCharCode(b); });
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function b64urlDecode(s) {
+    let t = s.replace(/-/g, '+').replace(/_/g, '/');
+    while (t.length % 4) t += '=';
+    return new TextDecoder().decode(Uint8Array.from(atob(t), (c) => c.charCodeAt(0)));
+  }
+
+  function encodeSchedule(raw) {
+    return b64urlEncode(JSON.stringify(raw));
+  }
+
+  function parseYMD(s, endOfDay) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s));
+    if (!m) throw new Error('bad schedule');
+    return endOfDay ? new Date(+m[1], +m[2] - 1, +m[3], 23, 59, 59) : new Date(+m[1], +m[2] - 1, +m[3]);
+  }
+
+  /** Raw: {v:1, s:'YYYY-MM-DD', e:'YYYY-MM-DD', h:[holiday dates], c:[[name, code]], k:[[course, 'YYYYMMDDHHMM', minutes, 'L'|'P'|'B'|'O', hours]]} */
+  function decodeSchedule(str) {
+    let raw;
+    try {
+      raw = JSON.parse(b64urlDecode(String(str)));
+    } catch (e) {
+      throw new Error('bad schedule');
+    }
+    if (!raw || raw.v !== 1 || !Array.isArray(raw.c) || !Array.isArray(raw.k)) throw new Error('bad schedule');
+    const holidays = new Set(Array.isArray(raw.h) ? raw.h : []);
+    const courses = raw.c.map(([name, code]) => ({ name: String(name), code: code ? String(code) : '' }));
+    const classes = [];
+    for (const [course, when, minutes, type, hours] of raw.k) {
+      const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})$/.exec(String(when));
+      if (!m || !courses[course]) throw new Error('bad schedule');
+      const start = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
+      if (holidays.has(ymd(start))) continue;
+      classes.push({
+        course, start, end: new Date(start.getTime() + Number(minutes) * 60000),
+        type: SCHED_TYPE[type] || 'other', hours: Number(hours) || 1,
+      });
+    }
+    classes.sort((a, b) => a.start - b.start);
+    return { termStart: parseYMD(raw.s), termEnd: parseYMD(raw.e, true), holidays: Array.from(holidays), courses, classes, raw: str };
+  }
+
+  function termWeeks(s) {
+    return Math.ceil((s.termEnd - s.termStart) / (7 * DAY_MS));
+  }
+
+  function termWeek(s, now) {
+    const day = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const w = Math.floor(Math.round((day - s.termStart) / DAY_MS) / 7) + 1;
+    return Math.min(termWeeks(s), Math.max(1, w));
+  }
+
+  const normName = (t) => String(t).toLowerCase().replace(/&/g, ' and ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const STOP = new Set(['and', 'the', 'for', 'with', 'introduction']);
+
+  function matchCourse(moodleName, courses) {
+    const mn = normName(moodleName);
+    const compact = mn.replace(/\s/g, '');
+    const mt = new Set(mn.split(' '));
+    let best = -1;
+    let bestScore = 0;
+    courses.forEach((c, i) => {
+      const cn = normName(c.name);
+      let score = 0;
+      if (c.code && compact.includes(c.code.toLowerCase())) score = 3;
+      else if (cn.length >= 4 && mn.includes(cn)) score = 2;
+      else if (mn.length >= 8 && cn.includes(mn)) score = 1.5;
+      else {
+        const toks = cn.split(' ').filter((t) => t.length >= 3 && !STOP.has(t));
+        const hit = toks.filter((t) => mt.has(t)).length;
+        if (toks.length && hit / toks.length >= 0.75) score = hit / toks.length;
+      }
+      if (score > bestScore) { bestScore = score; best = i; }
+    });
+    return best;
+  }
+
+  function plannedFor(schedule, courseIdx, moodleName) {
+    let list = schedule.classes.filter((c) => c.course === courseIdx);
+    if (/lecture|лекц|дәріс/i.test(moodleName)) list = list.filter((c) => c.type === 'lecture');
+    else if (/practi|практ/i.test(moodleName)) list = list.filter((c) => c.type !== 'lecture');
+    return list;
+  }
+
+  function termStats(sessions, planned, thresholdPct, now, termStart, summary) {
+    const taken = sessions.filter((s) => s.taken);
+    const P = sum(taken.map((s) => s.points));
+    const M = sum(taken.map((s) => (s.maxPoints ?? s.points)));
+    const S = sessions.filter((s) => s.start >= termStart && s.start <= now).length;
+    const past = planned.filter((p) => p.start <= now);
+    const E = past.length;
+    const H = sum(past.map((p) => p.hours));
+    const unit = S > 0 && Math.abs(S - H) < Math.abs(S - E) ? 'hour' : 'class';
+    const markedAlready = (p) => taken.some((s) => sameDay(s.start, p.start) && Math.abs(s.start - p.start) < 3 * 3600000);
+    const future = planned.filter((p) => p.end > now && !markedAlready(p));
+    const R = unit === 'hour' ? sum(future.map((p) => p.hours)) : future.length;
+    const maxes = taken.map((s) => s.maxPoints).filter((x) => x !== null && x !== undefined);
+    const anyMax = sessions.map((s) => s.maxPoints).filter((x) => x !== null && x !== undefined);
+    const m = maxes.length ? avg(maxes) : anyMax.length ? avg(anyMax) : 1;
+    const t = thresholdPct / 100;
+    const denom = M + R * m;
+    const fromSummary = summary && summary.percentTaken !== null && summary.percentTaken !== undefined;
+    return {
+      percent: fromSummary ? summary.percentTaken : M > 0 ? round1((100 * P) / M) : null,
+      projected: denom > 0 ? round1((100 * (P + R * m)) / denom) : null,
+      allowedMisses: R === 0 ? 0 : Math.min(R, Math.max(0, Math.floor((P + R * m - t * denom) / m + 1e-9))),
+      remaining: R,
+      unit,
+      absences: taken.filter((s) => s.points === 0).length,
+      taken: taken.length,
+    };
+  }
+
+  function todayFromSchedule(schedule, courses, now) {
+    return schedule.classes.filter((c) => sameDay(c.start, now)).map((c) => {
+      const mc = courses.find((x) => matchCourse(x.name, schedule.courses) === c.course) || null;
+      const sessions = (mc && mc.attendance && mc.attendance.sessions) || [];
+      const marks = sessions.filter((s) => s.start >= c.start - 30 * 60000 && s.start < c.end);
+      const mark = marks.find((s) => s.taken) || marks[0] || null;
+      return {
+        start: c.start, end: c.end, type: c.type, hours: c.hours,
+        description: c.hours > 1 ? `${c.hours} × 50 мин` : '50 мин',
+        courseName: schedule.courses[c.course].name,
+        courseId: mc ? mc.id : null,
+        status: mark ? mark.status : null,
+        points: mark ? mark.points : null,
+        maxPoints: mark ? mark.maxPoints : null,
+        taken: !!(mark && mark.taken),
+      };
+    }).sort((a, b) => a.start - b.start);
+  }
+
+  // ---------------------------------------------------------------------------
   // Calendar export and diagnostics report
   // ---------------------------------------------------------------------------
 
@@ -465,10 +614,11 @@
   // ---------------------------------------------------------------------------
 
   const LMS_HOST = 'lms.astanait.edu.kz';
-  const VERSION = '0.1.0';
+  const VERSION = '0.2.0';
   const KEY_DATA = 'aitu.dashboard';
   const KEY_CACHE = 'aitu.cache';
   const KEY_THRESHOLD = 'aitu.threshold';
+  const KEY_SCHEDULE = 'aitu.schedule';
   const AUTO_REFRESH_MS = 10 * 60 * 1000;
 
   const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -566,7 +716,13 @@
       report: [],
       reportText: null,
       threshold: Number(readJSON(KEY_THRESHOLD, 70)) || 70,
+      schedule: null,
+      flash: null,
     };
+    const savedSchedule = readJSON(KEY_SCHEDULE, null);
+    if (savedSchedule) {
+      try { state.schedule = decodeSchedule(savedSchedule); } catch (e) { state.schedule = null; }
+    }
     const cached = readJSON(KEY_DATA, null);
     if (cached) {
       try { state.data = reviveDashboard(cached); } catch (e) { state.data = null; }
@@ -620,7 +776,21 @@
       showFab(true);
     }
 
+    function importSchedule() {
+      const enc = location.hash.slice('#aitu-import='.length);
+      try {
+        state.schedule = decodeSchedule(enc);
+        writeJSON(KEY_SCHEDULE, enc);
+        const s = state.schedule;
+        state.flash = `Расписание загружено: ${s.classes.length} занятий, ${dayLabel(s.termStart)} – ${dayLabel(s.termEnd)}.`;
+      } catch (e) {
+        state.flash = 'Не получилось прочитать ссылку с расписанием.';
+      }
+      history.replaceState(null, '', location.pathname + location.search + '#aitu');
+    }
+
     function route() {
+      if (location.hash.startsWith('#aitu-import=')) importSchedule();
       if (location.hash === '#aitu') openPanel();
       else closePanel();
     }
@@ -685,7 +855,12 @@
     }
 
     function exportCalendar() {
-      const ics = buildICS(allSessions(), new Date());
+      const sched = state.schedule;
+      const list = sched
+        ? sched.classes.map((c) => ({ start: c.start, end: c.end, type: c.type,
+          description: c.hours > 1 ? `${c.hours} × 50 мин` : '50 мин', courseName: sched.courses[c.course].name }))
+        : allSessions();
+      const ics = buildICS(list, new Date());
       const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -722,6 +897,10 @@
       else if (a === 'grades') return openGrades(Number(id));
       else if (a === 'ics') return exportCalendar();
       else if (a === 'report') return copyReport();
+      else if (a === 'unschedule') {
+        state.schedule = null;
+        try { localStorage.removeItem(KEY_SCHEDULE); } catch (e) { /* ignore */ }
+      } else if (a === 'flash') state.flash = null;
       else return;
       render();
     }
@@ -749,9 +928,18 @@
     function viewToday() {
       const d = state.data;
       const now = new Date();
-      const today = allSessions().filter((s) => sameDay(s.start, now)).sort((a, b) => a.start - b.start);
-      const upcoming = d ? allSessions().filter((s) => s.start > now && !sameDay(s.start, now))
-        .sort((a, b) => a.start - b.start) : [];
+      const sched = state.schedule;
+      const courses = d ? d.courses : [];
+      let today;
+      let upcoming;
+      if (sched) {
+        today = todayFromSchedule(sched, courses, now);
+        const next = sched.classes.find((c) => c.start > now && !sameDay(c.start, now));
+        upcoming = next ? todayFromSchedule(sched, courses, next.start) : [];
+      } else {
+        today = allSessions().filter((s) => sameDay(s.start, now)).sort((a, b) => a.start - b.start);
+        upcoming = allSessions().filter((s) => s.start > now && !sameDay(s.start, now)).sort((a, b) => a.start - b.start);
+      }
       const item = (s) => {
         const time = hhmm(s.start) + (s.end ? '–' + hhmm(s.end) : '');
         let status = s.status ? esc(s.status) : (s.end || s.start) < now ? 'не отмечено' : 'впереди';
@@ -777,18 +965,42 @@
         if (c.attendance.error) {
           return `<div class="card">${head}<div class="err">не удалось прочитать (${esc(c.attendance.error)})</div></div>`;
         }
-        const st = statsFor(c);
+        const sched = state.schedule;
+        const idx = sched ? matchCourse(c.name, sched.courses) : -1;
+        let st;
+        let note;
+        let cls;
+        if (idx >= 0) {
+          st = termStats(c.attendance.sessions, plannedFor(sched, idx, c.name), state.threshold, new Date(),
+            sched.termStart, c.attendance.summary);
+          const unit = st.unit === 'hour' ? 'ак. часов' : 'занятий';
+          note = `сейчас ${st.percent === null ? '—' : st.percent + '%'} · если ходить на всё: ${st.projected === null ? '—' : st.projected + '%'}`;
+          note += st.remaining
+            ? `<br><b>можно пропустить ещё ${st.allowedMisses} ${unit}</b> из ${st.remaining} оставшихся`
+            : '<br>занятий в триместре больше нет';
+          note += `<br>пропусков: ${st.absences} из ${st.taken}`;
+          if (st.projected !== null && st.projected < state.threshold) {
+            note += `<br><span class="err">даже если ходить на всё — ниже ${state.threshold}%</span>`;
+          }
+          cls = st.projected !== null && st.projected < state.threshold ? 'bad'
+            : st.remaining && st.allowedMisses <= 1 ? 'warn' : 'ok';
+        } else {
+          st = statsFor(c);
+          note = `пропусков: ${st.absences} из ${st.taken}`;
+          note += st.allowedMisses === null ? ' · будущих занятий нет' : ` · можно пропустить ещё ${st.allowedMisses} из ${st.remaining}`;
+          if (sched) note += '<br>нет в расписании — считаю только по Moodle';
+          cls = pctClass(st.percent);
+        }
         const pct = st.percent === null ? '—' : `${st.percent}%`;
-        let note = `пропусков: ${st.absences} из ${st.taken}`;
-        note += st.allowedMisses === null ? ' · будущих занятий нет' : ` · можно пропустить ещё ${st.allowedMisses} из ${st.remaining}`;
         let list = '';
         if (state.open[c.id]) {
           list = '<div class="list">' + c.attendance.sessions.map((s) => `<div><span class="time">${dayLabel(s.start)} ${hhmm(s.start)}</span>
             <span class="grow">${esc(s.description)}</span><span>${s.status ? esc(s.status) : '—'}</span></div>`).join('') + '</div>';
         }
         return `<div class="card" data-a="att" data-id="${c.id}"><div class="row">${head}
-          <div class="pct ${pctClass(st.percent)}">${pct}</div></div><div class="muted">${note}</div>${list}</div>`;
-      }).join('') + `<div class="muted" style="margin:4px">Порог: ${state.threshold}% (меняется в ⚙)</div>`;
+          <div class="pct ${cls}">${pct}</div></div><div class="muted">${note}</div>${list}</div>`;
+      }).join('') + `<div class="muted" style="margin:4px">Порог: ${state.threshold}% за весь триместр (меняется в ⚙).${
+        state.schedule ? ' Будущие занятия — из расписания, без праздников.' : ' Расписание не загружено — будущие занятия видны, только если преподаватель создал их в Moodle.'}</div>`;
     }
 
     function viewGrades() {
@@ -815,7 +1027,22 @@
       const rep = state.reportText !== null
         ? `<div class="muted" style="margin-top:8px">${state.reportCopied ? 'Скопировано. Вставь в чат.' : 'Не удалось скопировать автоматически — выдели текст ниже и скопируй.'}</div>
            <textarea readonly>${esc(state.reportText)}</textarea>` : '';
-      return `<div class="card"><label class="row"><span class="grow">Порог аттенданса, %</span>
+      const sc = state.schedule;
+      let schedCard;
+      if (sc) {
+        const missing = state.data
+          ? sc.courses.filter((_, i) => !state.data.courses.some((c) => matchCourse(c.name, sc.courses) === i)).map((c) => c.name)
+          : [];
+        schedCard = `<div class="card"><div class="name">Расписание</div>
+          <div class="muted">${sc.classes.length} занятий, ${dayLabel(sc.termStart)} – ${dayLabel(sc.termEnd)},
+          неделя ${termWeek(sc, new Date())} из ${termWeeks(sc)}. Праздники исключены.</div>
+          ${missing.length ? `<div class="err" style="margin-top:6px">Не нашёл в LMS: ${missing.map(esc).join(', ')}</div>` : ''}
+          <button class="btn secondary" data-a="unschedule">Удалить расписание</button></div>`;
+      } else {
+        schedCard = `<div class="card"><div class="name">Расписание не загружено</div>
+          <div class="muted">Без него аттенданс за весь триместр не посчитать: открой ссылку-импорт из чата.</div></div>`;
+      }
+      return schedCard + `<div class="card"><label class="row"><span class="grow">Порог аттенданса, %</span>
           <input type="number" name="threshold" min="0" max="100" value="${state.threshold}"></label></div>
         <div class="card"><button class="btn" data-a="ics">Добавить пары в Календарь</button>
           <div class="muted" style="margin-top:6px">Пары на 7 дней вперёд с напоминанием за 15 минут. Повторное добавление может создать дубли.</div></div>
@@ -845,7 +1072,9 @@
         body = (state.error ? `<div class="card err">Не удалось обновить: ${esc(state.error)}. Показаны прошлые данные.</div>` : '')
           + (state.tab === 'today' ? viewToday() : state.tab === 'att' ? viewAttendance() : viewGrades());
       }
-      const upd = state.loading ? 'обновляю…' : state.data ? `обновлено в ${hhmm(new Date(state.data.updatedAt))}` : '';
+      let upd = state.loading ? 'обновляю…' : state.data ? `обновлено в ${hhmm(new Date(state.data.updatedAt))}` : '';
+      if (state.schedule) upd = `неделя ${termWeek(state.schedule, new Date())} из ${termWeeks(state.schedule)} · ${upd}`;
+      if (state.flash) body = `<div class="card" data-a="flash">${esc(state.flash)} <span class="muted">(скрыть)</span></div>` + body;
       const tab = (id, label) => `<button data-a="tab" data-id="${id}" class="${state.tab === id && !state.settings ? 'on' : ''}">${label}</button>`;
       root.innerHTML = `<style>${CSS}</style><div class="app">
         <header><h1>AITU<small>${upd}</small></h1>
@@ -887,6 +1116,14 @@
     reviveDashboard,
     buildICS,
     pageSkeleton,
+    encodeSchedule,
+    decodeSchedule,
+    termWeek,
+    termWeeks,
+    matchCourse,
+    plannedFor,
+    termStats,
+    todayFromSchedule,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
