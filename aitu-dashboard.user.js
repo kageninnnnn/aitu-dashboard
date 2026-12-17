@@ -208,6 +208,50 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Grades (grade/report/overview, grade/report/user)
+  // ---------------------------------------------------------------------------
+
+  function parseGradesOverview(html) {
+    const doc = parseDoc(html);
+    const table = doc.querySelector('table#overview-grade');
+    if (!table) return [];
+    const out = [];
+    table.querySelectorAll('tbody tr').forEach((row) => {
+      const a = row.querySelector('td a[href]');
+      if (!a) return;
+      const m = /[?&]id=(\d+)/.exec(a.getAttribute('href'));
+      if (!m) return;
+      const cells = row.querySelectorAll('td');
+      out.push({ courseId: Number(m[1]), name: cellText(a), grade: cellText(cells[1]) });
+    });
+    return out;
+  }
+
+  function parseUserGrades(html) {
+    const doc = parseDoc(html);
+    const table = doc.querySelector('table.user-grade');
+    if (!table) throw new Error('grade table not found');
+    const items = [];
+    table.querySelectorAll('tr').forEach((row) => {
+      const nameCell = row.querySelector('.column-itemname');
+      if (!nameCell || nameCell.classList.contains('header')) return;
+      const title = nameCell.querySelector('.rowtitle') || nameCell.querySelector('.category-name') || nameCell;
+      const col = (c) => cellText(row.querySelector('.column-' + c));
+      items.push({
+        name: cellText(title),
+        grade: col('grade'),
+        range: col('range'),
+        percentage: col('percentage'),
+        isTotal: !!nameCell.querySelector('.courseitem'),
+        isCategory: nameCell.classList.contains('category'),
+      });
+    });
+    const totals = items.filter((i) => i.isTotal);
+    const last = totals[totals.length - 1];
+    return { items, total: last ? { grade: last.grade, percentage: last.percentage } : null };
+  }
+
+  // ---------------------------------------------------------------------------
   // Exports / entry
   // ---------------------------------------------------------------------------
 
@@ -218,6 +262,8 @@
     parseAttendancePage,
     parseAttendanceIndex,
     attendanceStats,
+    parseGradesOverview,
+    parseUserGrades,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
