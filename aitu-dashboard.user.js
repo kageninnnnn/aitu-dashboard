@@ -84,6 +84,129 @@
     return m ? Number(m[0].replace(',', '.')) : null;
   }
 
+  function parseDoc(html) {
+    return new DOMParser().parseFromString(html, 'text/html');
+  }
+
+  function cellText(el) {
+    return el ? el.textContent.replace(/\s+/g, ' ').trim() : '';
+  }
+
+  const round1 = (x) => Math.round(x * 10) / 10;
+
+  // ---------------------------------------------------------------------------
+  // Attendance (mod_attendance view.php?id=CMID&view=5, student view)
+  // ---------------------------------------------------------------------------
+
+  const ATT_COLS = ['datecol', 'desccol', 'statuscol', 'pointscol', 'remarkscol'];
+
+  function attendanceColumns(table) {
+    const headRow = table.querySelector('thead tr') || table.querySelector('tr');
+    const ths = headRow ? Array.from(headRow.querySelectorAll('th')) : [];
+    const idx = {};
+    ths.forEach((th, i) => {
+      ATT_COLS.forEach((c) => { if (th.classList.contains(c)) idx[c] = i; });
+    });
+    if (idx.datecol === undefined || idx.statuscol === undefined) {
+      // No column classes: Date, Description, [custom fields...], Status, Points, Remarks.
+      const n = ths.length;
+      return { datecol: 0, desccol: 1, statuscol: n - 3, pointscol: n - 2, remarkscol: n - 1 };
+    }
+    return idx;
+  }
+
+  function statusText(cell) {
+    if (!cell) return null;
+    const c = cell.cloneNode(true);
+    c.querySelectorAll('a').forEach((a) => a.remove());
+    const t = cellText(c);
+    return !t || t === '?' ? null : t;
+  }
+
+  function parsePoints(text) {
+    const parts = String(text || '').split('/');
+    return {
+      points: parseNumber(parts[0]),
+      maxPoints: parts.length > 1 ? parseNumber(parts[1]) : null,
+    };
+  }
+
+  function parseAttendancePage(html) {
+    const doc = parseDoc(html);
+    const table = doc.querySelector('table.attwidth');
+    if (!table) throw new Error('attendance table not found');
+    const col = attendanceColumns(table);
+    const rows = Array.from(table.querySelectorAll('tbody tr'));
+    const sessions = [];
+    let unparsed = 0;
+    for (const row of rows) {
+      const cells = Array.from(row.querySelectorAll('td'));
+      if (!cells.length) continue;
+      const dt = parseSessionDateTime(cellText(cells[col.datecol]));
+      if (!dt) { unparsed++; continue; }
+      const description = cellText(cells[col.desccol]);
+      const special = cells.some((c) => c.colSpan >= 3);
+      let status = null;
+      let pts = { points: null, maxPoints: null };
+      if (!special) {
+        status = statusText(cells[col.statuscol]);
+        pts = parsePoints(cellText(cells[col.pointscol]));
+      }
+      sessions.push({
+        start: dt.start,
+        end: dt.end,
+        description,
+        type: classifySession(description),
+        status,
+        points: pts.points,
+        maxPoints: pts.maxPoints,
+        taken: pts.points !== null,
+      });
+    }
+    if (rows.length && !sessions.length && unparsed) throw new Error('session dates not recognised');
+
+    const summary = { taken: null, percentTaken: null, maxPossiblePercent: null };
+    const att = doc.querySelector('table.attlist');
+    if (att) {
+      const vals = Array.from(att.querySelectorAll('tr')).map((r) => cellText(r.querySelectorAll('td')[1]));
+      summary.taken = parseNumber(vals[0]);
+      summary.percentTaken = parseNumber(vals[2]);
+      summary.maxPossiblePercent = vals.length >= 8 ? parseNumber(vals[7]) : null;
+    }
+    return { sessions, summary };
+  }
+
+  function parseAttendanceIndex(html) {
+    const doc = parseDoc(html);
+    const ids = [];
+    doc.querySelectorAll('a[href]').forEach((a) => {
+      const m = /(?:^|mod\/attendance\/)view\.php\?id=(\d+)/.exec(a.getAttribute('href'));
+      if (m && !ids.includes(Number(m[1]))) ids.push(Number(m[1]));
+    });
+    return ids;
+  }
+
+  function attendanceStats(sessions, thresholdPct, now, summary) {
+    const taken = sessions.filter((s) => s.taken);
+    const P = taken.reduce((a, s) => a + s.points, 0);
+    const M = taken.reduce((a, s) => a + (s.maxPoints ?? s.points), 0);
+    const future = sessions.filter((s) => !s.taken && s.start > now);
+    const maxes = future.map((s) => s.maxPoints).filter((x) => x !== null);
+    const takenMaxes = taken.map((s) => s.maxPoints).filter((x) => x !== null);
+    const avg = (a) => a.reduce((x, y) => x + y, 0) / a.length;
+    const m = maxes.length ? avg(maxes) : takenMaxes.length ? avg(takenMaxes) : 1;
+    const R = future.length;
+    const t = thresholdPct / 100;
+    const fromSummary = summary && summary.percentTaken !== null && summary.percentTaken !== undefined;
+    return {
+      percent: fromSummary ? summary.percentTaken : M > 0 ? round1((100 * P) / M) : null,
+      taken: taken.length,
+      absences: taken.filter((s) => s.points === 0).length,
+      remaining: R,
+      allowedMisses: R === 0 ? null : Math.max(0, Math.floor((P + R * m - t * (M + R * m)) / m + 1e-9)),
+    };
+  }
+
   // ---------------------------------------------------------------------------
   // Exports / entry
   // ---------------------------------------------------------------------------
@@ -92,6 +215,9 @@
     parseSessionDateTime,
     classifySession,
     parseNumber,
+    parseAttendancePage,
+    parseAttendanceIndex,
+    attendanceStats,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
