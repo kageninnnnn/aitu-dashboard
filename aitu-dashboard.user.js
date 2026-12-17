@@ -252,6 +252,149 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Loader: walks LMS pages with the user's own session
+  // ---------------------------------------------------------------------------
+
+  class NotLoggedIn extends Error {
+    constructor() {
+      super('not logged in');
+      this.name = 'NotLoggedIn';
+    }
+  }
+
+  const CMID_TTL = 7 * 24 * 3600 * 1000;
+  const COURSES_METHOD = 'core_course_get_enrolled_courses_by_timeline_classification';
+
+  function extractSesskey(html) {
+    const m = /"sesskey"\s*:\s*"([^"]+)"/.exec(html) || /sesskey=([A-Za-z0-9]+)/.exec(html);
+    return m ? m[1] : null;
+  }
+
+  function limit(n) {
+    let active = 0;
+    const queue = [];
+    const next = () => {
+      if (active >= n || !queue.length) return;
+      active++;
+      const { fn, resolve, reject } = queue.shift();
+      Promise.resolve().then(fn).then(resolve, reject).finally(() => { active--; next(); });
+    };
+    return (fn) => new Promise((resolve, reject) => { queue.push({ fn, resolve, reject }); next(); });
+  }
+
+  function sameDay(a, b) {
+    return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  }
+
+  function makeGetter(fetchText, onPage) {
+    return async (path, opts) => {
+      const res = await fetchText(path, opts);
+      if (/\/login\/(index\.php)?/.test(res.url || '')) throw new NotLoggedIn();
+      if (onPage) onPage(path, res.text);
+      return res.text;
+    };
+  }
+
+  async function loadCourseList(get, sesskey) {
+    if (!sesskey) return null;
+    try {
+      const body = JSON.stringify([{ index: 0, methodname: COURSES_METHOD, args: {
+        offset: 0, limit: 0, classification: 'inprogress', sort: 'fullname', customfieldname: '', customfieldvalue: '',
+      } }]);
+      const text = await get(`/lib/ajax/service.php?sesskey=${encodeURIComponent(sesskey)}&info=${COURSES_METHOD}`, {
+        method: 'POST', body, headers: { 'Content-Type': 'application/json' },
+      });
+      const r = JSON.parse(text)[0];
+      if (!r || r.error || !r.data || !Array.isArray(r.data.courses)) return null;
+      return r.data.courses.map((c) => ({ id: Number(c.id), name: c.fullname || c.shortname || String(c.id) }));
+    } catch (e) {
+      if (e instanceof NotLoggedIn) throw e;
+      return null;
+    }
+  }
+
+  async function loadAttendance(get, course, cache, now, threshold) {
+    const cached = cache.cmids[course.id];
+    let ids;
+    if (cached && now.getTime() - cached.at < CMID_TTL) {
+      ids = cached.ids;
+    } else {
+      ids = parseAttendanceIndex(await get(`/mod/attendance/index.php?id=${course.id}`));
+      cache.cmids[course.id] = { ids, at: now.getTime() };
+    }
+    if (!ids.length) return null;
+    let sessions = [];
+    let summary = null;
+    for (const cmid of ids) {
+      const page = parseAttendancePage(await get(`/mod/attendance/view.php?id=${cmid}&view=5`));
+      sessions = sessions.concat(page.sessions);
+      summary = ids.length === 1 ? page.summary : null;
+    }
+    sessions.sort((a, b) => a.start - b.start);
+    return { sessions, summary, stats: attendanceStats(sessions, threshold, now, summary), error: null };
+  }
+
+  async function loadDashboard({ fetchText, now = new Date(), threshold = 70, cache = { cmids: {} }, onPage }) {
+    if (!cache.cmids) cache.cmids = {};
+    const get = makeGetter(fetchText, onPage);
+    const sesskey = extractSesskey(await get('/my/'));
+    let courses = await loadCourseList(get, sesskey);
+
+    let overview = [];
+    try {
+      overview = parseGradesOverview(await get('/grade/report/overview/index.php'));
+    } catch (e) {
+      if (e instanceof NotLoggedIn) throw e;
+    }
+    if (!courses) courses = overview.map((o) => ({ id: o.courseId, name: o.name }));
+    const grades = new Map(overview.map((o) => [o.courseId, o.grade]));
+
+    const run = limit(3);
+    const result = await Promise.all(courses.map((c) => run(async () => {
+      let attendance;
+      try {
+        attendance = await loadAttendance(get, c, cache, now, threshold);
+      } catch (e) {
+        if (e instanceof NotLoggedIn) throw e;
+        attendance = { sessions: [], summary: null, stats: null, error: e.message || String(e) };
+      }
+      return { id: c.id, name: c.name, grade: grades.has(c.id) ? grades.get(c.id) : null, attendance };
+    })));
+    result.sort((a, b) => a.name.localeCompare(b.name));
+
+    const today = [];
+    for (const c of result) {
+      if (!c.attendance) continue;
+      for (const s of c.attendance.sessions) {
+        if (sameDay(s.start, now)) today.push(Object.assign({}, s, { courseId: c.id, courseName: c.name }));
+      }
+    }
+    today.sort((a, b) => a.start - b.start);
+    return { updatedAt: now.toISOString(), courses: result, today };
+  }
+
+  async function loadCourseGrades(fetchText, courseId) {
+    const get = makeGetter(fetchText);
+    return parseUserGrades(await get(`/grade/report/user/index.php?id=${courseId}`));
+  }
+
+  function reviveSession(s) {
+    return Object.assign({}, s, { start: new Date(s.start), end: s.end ? new Date(s.end) : null });
+  }
+
+  function reviveDashboard(d) {
+    return {
+      updatedAt: d.updatedAt,
+      today: (d.today || []).map(reviveSession),
+      courses: (d.courses || []).map((c) => Object.assign({}, c, {
+        attendance: c.attendance ? Object.assign({}, c.attendance, {
+          sessions: (c.attendance.sessions || []).map(reviveSession),
+        }) : null,
+      })),
+    };
+  }
+
+  // ---------------------------------------------------------------------------
   // Exports / entry
   // ---------------------------------------------------------------------------
 
@@ -264,6 +407,12 @@
     attendanceStats,
     parseGradesOverview,
     parseUserGrades,
+    NotLoggedIn,
+    extractSesskey,
+    limit,
+    loadDashboard,
+    loadCourseGrades,
+    reviveDashboard,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
