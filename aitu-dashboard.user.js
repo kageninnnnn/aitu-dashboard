@@ -395,6 +395,72 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Calendar export and diagnostics report
+  // ---------------------------------------------------------------------------
+
+  const TYPE_LABEL = { lecture: 'Лекция', practice: 'Практика', lab: 'Лаба', other: 'Занятие' };
+
+  function hash36(str) {
+    let h = 5381;
+    for (const ch of String(str)) h = ((h * 33) ^ ch.codePointAt(0)) >>> 0;
+    return h.toString(36);
+  }
+
+  const icsDate = (d) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+  const icsText = (t) => String(t).replace(/\\/g, '\\\\').replace(/([,;])/g, '\\$1').replace(/\n/g, '\\n');
+
+  function buildICS(sessions, now, days = 7) {
+    const until = now.getTime() + days * 86400000;
+    const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//aitu-dashboard//RU', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH'];
+    for (const s of sessions) {
+      const t = s.start.getTime();
+      if (t < now.getTime() || t >= until) continue;
+      const end = s.end || new Date(t + 50 * 60000);
+      lines.push(
+        'BEGIN:VEVENT',
+        `UID:aitu-${Math.floor(t / 1000)}-${hash36(s.courseName)}@aitu-dashboard`,
+        `DTSTAMP:${icsDate(now)}`,
+        `DTSTART:${icsDate(s.start)}`,
+        `DTEND:${icsDate(end)}`,
+        `SUMMARY:${icsText(s.courseName)} — ${TYPE_LABEL[s.type] || TYPE_LABEL.other}`,
+        `DESCRIPTION:${icsText(s.description || '')}`,
+        'BEGIN:VALARM',
+        'ACTION:DISPLAY',
+        'DESCRIPTION:Скоро пара',
+        'TRIGGER:-PT15M',
+        'END:VALARM',
+        'END:VEVENT',
+      );
+    }
+    lines.push('END:VCALENDAR');
+    return lines.join('\r\n') + '\r\n';
+  }
+
+  const mask = (t) => t.replace(/\p{Lu}/gu, 'A').replace(/\p{Ll}/gu, 'a').replace(/\d/g, '9');
+
+  function pageSkeleton(html, label) {
+    const doc = parseDoc(String(html));
+    const tables = Array.from(doc.querySelectorAll('table'));
+    const out = [`== ${label.replace(/\d{3,}/g, 'N')}`, `tables: ${tables.length}`];
+    for (const t of tables) {
+      const rows = Array.from(t.querySelectorAll('tr'));
+      const body = rows.filter((r) => r.querySelector('td'));
+      out.push(`-- table id="${t.id}" class="${t.className}" rows: ${body.length}`);
+      const head = rows.find((r) => !r.querySelector('td') && r.querySelector('th'));
+      if (head) {
+        out.push('header: ' + Array.from(head.querySelectorAll('th'))
+          .map((c) => `[${c.className}]${cellText(c)}`).join(' | '));
+      }
+      body.slice(0, 2).forEach((r) => {
+        out.push('row: ' + Array.from(r.children)
+          .map((c) => `${c.tagName.toLowerCase()}[${c.className}]${c.colSpan > 1 ? `{${c.colSpan}}` : ''}${mask(cellText(c))}`)
+          .join(' | '));
+      });
+    }
+    return out.join('\n');
+  }
+
+  // ---------------------------------------------------------------------------
   // Exports / entry
   // ---------------------------------------------------------------------------
 
@@ -413,6 +479,8 @@
     loadDashboard,
     loadCourseGrades,
     reviveDashboard,
+    buildICS,
+    pageSkeleton,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
