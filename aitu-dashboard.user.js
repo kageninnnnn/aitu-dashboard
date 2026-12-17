@@ -461,6 +461,400 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Browser UI
+  // ---------------------------------------------------------------------------
+
+  const LMS_HOST = 'lms.astanait.edu.kz';
+  const VERSION = '0.1.0';
+  const KEY_DATA = 'aitu.dashboard';
+  const KEY_CACHE = 'aitu.cache';
+  const KEY_THRESHOLD = 'aitu.threshold';
+  const AUTO_REFRESH_MS = 10 * 60 * 1000;
+
+  const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const pad = (n) => String(n).padStart(2, '0');
+  const hhmm = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const WD = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
+  const dayLabel = (d) => `${WD[d.getDay()]} ${pad(d.getDate())}.${pad(d.getMonth() + 1)}`;
+
+  function readJSON(key, fallback) {
+    try {
+      const v = localStorage.getItem(key);
+      return v ? JSON.parse(v) : fallback;
+    } catch (e) {
+      return fallback;
+    }
+  }
+
+  function writeJSON(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* storage full or blocked */ }
+  }
+
+  async function browserFetch(path, opts) {
+    const res = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts || {}));
+    if (!res.ok) throw new Error(`HTTP ${res.status} ${path}`);
+    return { url: res.url, text: await res.text() };
+  }
+
+  const CSS = `
+    :host { all: initial; }
+    * { box-sizing: border-box; }
+    .app { position: fixed; inset: 0; display: flex; flex-direction: column; z-index: 2147483000;
+      font: 16px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f2f2f7; color: #111; -webkit-text-size-adjust: 100%; }
+    header { display: flex; align-items: center; gap: 8px; padding: calc(env(safe-area-inset-top) + 10px) 16px 10px;
+      background: #fff; border-bottom: 1px solid #ddd; }
+    header h1 { font-size: 20px; margin: 0; flex: 1; }
+    header small { display: block; font-size: 12px; font-weight: 400; color: #888; }
+    button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+    .icon { font-size: 18px; padding: 6px 10px; border-radius: 8px; background: #e9e9ef; }
+    main { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 12px 12px 24px; }
+    nav { display: flex; background: #fff; border-top: 1px solid #ddd; padding-bottom: env(safe-area-inset-bottom); }
+    nav button { flex: 1; padding: 12px 0; font-size: 15px; color: #888; }
+    nav button.on { color: #0a64d6; font-weight: 600; }
+    .card { background: #fff; border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; }
+    .row { display: flex; align-items: center; gap: 10px; }
+    .grow { flex: 1; min-width: 0; }
+    .muted { color: #888; font-size: 13px; }
+    .time { font-variant-numeric: tabular-nums; font-weight: 600; min-width: 92px; }
+    .badge { font-size: 12px; padding: 2px 8px; border-radius: 10px; background: #e9e9ef; white-space: nowrap; }
+    .lecture { background: #dbeafe; color: #1e40af; } .practice { background: #dcfce7; color: #166534; }
+    .lab { background: #fef3c7; color: #92400e; }
+    .pct { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .ok { color: #15803d; } .warn { color: #b45309; } .bad { color: #dc2626; }
+    .err { color: #dc2626; font-size: 14px; }
+    .name { font-weight: 600; overflow-wrap: anywhere; }
+    .list { margin-top: 10px; border-top: 1px solid #eee; padding-top: 6px; font-size: 14px; }
+    .list div { display: flex; gap: 8px; padding: 4px 0; }
+    .list .cat { font-weight: 600; color: #555; margin-top: 6px; }
+    .list .total { font-weight: 700; border-top: 1px solid #eee; }
+    .center { text-align: center; padding: 40px 16px; color: #666; }
+    .btn { display: block; width: 100%; text-align: center; padding: 12px; border-radius: 10px;
+      background: #0a64d6; color: #fff; text-decoration: none; margin-top: 10px; font-weight: 600; }
+    .btn.secondary { background: #e9e9ef; color: #111; }
+    input[type=number] { font: inherit; width: 80px; padding: 6px; border-radius: 8px; border: 1px solid #ccc; }
+    textarea { width: 100%; height: 200px; font: 12px monospace; }
+    @media (prefers-color-scheme: dark) {
+      .app { background: #000; color: #eee; } header, nav, .card { background: #1c1c1e; border-color: #333; }
+      .icon, .badge, .btn.secondary { background: #2c2c2e; color: #eee; } .list, .list .total { border-color: #333; }
+      .lecture { background: #1e3a8a; color: #dbeafe; } .practice { background: #14532d; color: #dcfce7; }
+      .lab { background: #78350f; color: #fef3c7; } input, textarea { background: #2c2c2e; color: #eee; border-color: #444; }
+    }`;
+
+  function init() {
+    if (window.__aituInit) return;
+    window.__aituInit = true;
+    if (/^\/login\//.test(location.pathname)) return;
+
+    const state = {
+      tab: 'today',
+      settings: false,
+      data: null,
+      loading: false,
+      error: null,
+      notLoggedIn: false,
+      open: {},
+      grades: {},
+      report: [],
+      reportText: null,
+      threshold: Number(readJSON(KEY_THRESHOLD, 70)) || 70,
+    };
+    const cached = readJSON(KEY_DATA, null);
+    if (cached) {
+      try { state.data = reviveDashboard(cached); } catch (e) { state.data = null; }
+    }
+
+    let host = null;
+    let root = null;
+    let fab = null;
+    let savedOverflow = '';
+
+    function showFab(show) {
+      if (show && !fab) {
+        fab = document.createElement('a');
+        fab.id = 'aitu-fab';
+        fab.href = '/my/#aitu';
+        fab.textContent = 'AITU';
+        fab.setAttribute('style', 'position:fixed;right:14px;bottom:calc(env(safe-area-inset-bottom) + 14px);' +
+          'z-index:2147483000;background:#0a64d6;color:#fff;font:600 14px -apple-system,sans-serif;' +
+          'padding:10px 14px;border-radius:22px;text-decoration:none;box-shadow:0 2px 8px rgba(0,0,0,.3);');
+        document.body.appendChild(fab);
+      } else if (!show && fab) {
+        fab.remove();
+        fab = null;
+      }
+    }
+
+    function openPanel() {
+      showFab(false);
+      if (!host) {
+        host = document.createElement('div');
+        host.id = 'aitu-root';
+        root = host.attachShadow({ mode: 'open' });
+        root.addEventListener('click', onClick);
+        root.addEventListener('change', onChange);
+        document.body.appendChild(host);
+        savedOverflow = document.documentElement.style.overflow;
+        document.documentElement.style.overflow = 'hidden';
+      }
+      render();
+      const age = state.data ? Date.now() - new Date(state.data.updatedAt).getTime() : Infinity;
+      if (age > AUTO_REFRESH_MS) refresh();
+    }
+
+    function closePanel() {
+      if (host) {
+        host.remove();
+        host = null;
+        root = null;
+        document.documentElement.style.overflow = savedOverflow;
+      }
+      showFab(true);
+    }
+
+    function route() {
+      if (location.hash === '#aitu') openPanel();
+      else closePanel();
+    }
+
+    async function refresh() {
+      if (state.loading) return;
+      state.loading = true;
+      state.error = null;
+      render();
+      const report = [];
+      const cache = readJSON(KEY_CACHE, { cmids: {} });
+      try {
+        const data = await loadDashboard({
+          fetchText: browserFetch,
+          now: new Date(),
+          threshold: state.threshold,
+          cache,
+          onPage: (p, html) => report.push(pageSkeleton(html, p)),
+        });
+        state.data = data;
+        state.notLoggedIn = false;
+        state.grades = {};
+        writeJSON(KEY_DATA, data);
+        writeJSON(KEY_CACHE, cache);
+        data.courses.forEach((c) => {
+          if (c.attendance && c.attendance.error) report.push(`!! ${c.name.replace(/\S/g, 'a')}: ${c.attendance.error}`);
+        });
+      } catch (e) {
+        if (e instanceof NotLoggedIn) state.notLoggedIn = true;
+        else state.error = e.message || String(e);
+        report.push(`!! load failed: ${e.name}: ${e.message}`);
+      }
+      state.report = report;
+      state.loading = false;
+      render();
+    }
+
+    async function openGrades(id) {
+      const g = state.grades[id];
+      if (g && !g.error) {
+        g.open = !g.open;
+        return render();
+      }
+      state.grades[id] = { open: true, loading: true };
+      render();
+      try {
+        state.grades[id] = { open: true, result: await loadCourseGrades(browserFetch, id) };
+      } catch (e) {
+        if (e instanceof NotLoggedIn) state.notLoggedIn = true;
+        state.grades[id] = { open: true, error: e.message || String(e) };
+      }
+      render();
+    }
+
+    function allSessions() {
+      const out = [];
+      if (!state.data) return out;
+      state.data.courses.forEach((c) => {
+        if (c.attendance) c.attendance.sessions.forEach((s) => out.push(Object.assign({}, s, { courseName: c.name })));
+      });
+      return out;
+    }
+
+    function exportCalendar() {
+      const ics = buildICS(allSessions(), new Date());
+      const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'aitu-pary.ics';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 60000);
+    }
+
+    async function copyReport() {
+      const text = [`AITU Dashboard ${VERSION}`, navigator.userAgent, new Date().toISOString()]
+        .concat(state.report.length ? state.report : ['(нет данных: сначала нажми «Обновить»)'])
+        .join('\n\n');
+      state.reportText = text;
+      try {
+        await navigator.clipboard.writeText(text);
+        state.reportCopied = true;
+      } catch (e) {
+        state.reportCopied = false;
+      }
+      render();
+    }
+
+    function onClick(ev) {
+      const el = ev.target.closest('[data-a]');
+      if (!el) return;
+      const a = el.dataset.a;
+      const id = el.dataset.id;
+      if (a === 'tab') { state.tab = id; state.settings = false; }
+      else if (a === 'refresh') return refresh();
+      else if (a === 'settings') state.settings = !state.settings;
+      else if (a === 'close') { history.pushState(null, '', location.pathname + location.search); return route(); }
+      else if (a === 'att') state.open[id] = !state.open[id];
+      else if (a === 'grades') return openGrades(Number(id));
+      else if (a === 'ics') return exportCalendar();
+      else if (a === 'report') return copyReport();
+      else return;
+      render();
+    }
+
+    function onChange(ev) {
+      if (ev.target.name === 'threshold') {
+        const v = Math.min(100, Math.max(0, Number(ev.target.value) || 0));
+        state.threshold = v;
+        writeJSON(KEY_THRESHOLD, v);
+        render();
+      }
+    }
+
+    function statsFor(c) {
+      return attendanceStats(c.attendance.sessions, state.threshold, new Date(), c.attendance.summary);
+    }
+
+    function pctClass(p) {
+      if (p === null) return '';
+      if (p < state.threshold) return 'bad';
+      if (p < state.threshold + 10) return 'warn';
+      return 'ok';
+    }
+
+    function viewToday() {
+      const d = state.data;
+      const now = new Date();
+      const today = d ? d.today.filter((s) => sameDay(s.start, now)) : [];
+      const upcoming = d ? allSessions().filter((s) => s.start > now && !sameDay(s.start, now))
+        .sort((a, b) => a.start - b.start) : [];
+      const item = (s) => {
+        const time = hhmm(s.start) + (s.end ? '–' + hhmm(s.end) : '');
+        let status = s.status ? esc(s.status) : (s.end || s.start) < now ? 'не отмечено' : 'впереди';
+        if (s.taken && s.points !== null) status += ` · ${s.points}/${s.maxPoints}`;
+        return `<div class="card row"><div class="time">${time}</div><div class="grow">
+          <div class="name">${esc(s.courseName)}</div><div class="muted">${esc(s.description)}</div>
+          <div class="muted">${status}</div></div><span class="badge ${s.type}">${TYPE_LABEL[s.type]}</span></div>`;
+      };
+      let html = `<div class="muted" style="margin:0 4px 8px">Сегодня, ${dayLabel(now)}</div>`;
+      html += today.length ? today.map(item).join('') : '<div class="card">Сегодня пар нет</div>';
+      if (!today.length && upcoming.length) {
+        const nextDay = upcoming.filter((s) => sameDay(s.start, upcoming[0].start));
+        html += `<div class="muted" style="margin:14px 4px 8px">Ближайшие: ${dayLabel(upcoming[0].start)}</div>`;
+        html += nextDay.map(item).join('');
+      }
+      return html;
+    }
+
+    function viewAttendance() {
+      return state.data.courses.map((c) => {
+        const head = `<div class="name grow">${esc(c.name)}</div>`;
+        if (!c.attendance) return `<div class="card">${head}<div class="muted">нет журнала посещаемости</div></div>`;
+        if (c.attendance.error) {
+          return `<div class="card">${head}<div class="err">не удалось прочитать (${esc(c.attendance.error)})</div></div>`;
+        }
+        const st = statsFor(c);
+        const pct = st.percent === null ? '—' : `${st.percent}%`;
+        let note = `пропусков: ${st.absences} из ${st.taken}`;
+        note += st.allowedMisses === null ? ' · будущих занятий нет' : ` · можно пропустить ещё ${st.allowedMisses} из ${st.remaining}`;
+        let list = '';
+        if (state.open[c.id]) {
+          list = '<div class="list">' + c.attendance.sessions.map((s) => `<div><span class="time">${dayLabel(s.start)} ${hhmm(s.start)}</span>
+            <span class="grow">${esc(s.description)}</span><span>${s.status ? esc(s.status) : '—'}</span></div>`).join('') + '</div>';
+        }
+        return `<div class="card" data-a="att" data-id="${c.id}"><div class="row">${head}
+          <div class="pct ${pctClass(st.percent)}">${pct}</div></div><div class="muted">${note}</div>${list}</div>`;
+      }).join('') + `<div class="muted" style="margin:4px">Порог: ${state.threshold}% (меняется в ⚙)</div>`;
+    }
+
+    function viewGrades() {
+      return state.data.courses.map((c) => {
+        const g = state.grades[c.id];
+        let list = '';
+        if (g && g.open) {
+          if (g.loading) list = '<div class="list muted">Загружаю…</div>';
+          else if (g.error) list = `<div class="list err">не удалось прочитать (${esc(g.error)})</div>`;
+          else {
+            list = '<div class="list">' + g.result.items.map((i) => {
+              const cls = i.isTotal ? 'total' : i.isCategory ? 'cat' : '';
+              const val = i.isCategory ? '' : `${esc(i.grade)}${i.percentage && i.percentage !== '-' ? ` <span class="muted">(${esc(i.percentage)})</span>` : ''}`;
+              return `<div class="${cls}"><span class="grow">${esc(i.name)}</span><span>${val}</span></div>`;
+            }).join('') + '</div>';
+          }
+        }
+        return `<div class="card" data-a="grades" data-id="${c.id}"><div class="row"><div class="name grow">${esc(c.name)}</div>
+          <div class="pct">${esc(c.grade ?? '—')}</div></div>${list}</div>`;
+      }).join('') + '<div class="muted" style="margin:4px">Итог — как его считает Moodle. Нажми на предмет, чтобы раскрыть.</div>';
+    }
+
+    function viewSettings() {
+      const rep = state.reportText !== null
+        ? `<div class="muted" style="margin-top:8px">${state.reportCopied ? 'Скопировано. Вставь в чат.' : 'Не удалось скопировать автоматически — выдели текст ниже и скопируй.'}</div>
+           <textarea readonly>${esc(state.reportText)}</textarea>` : '';
+      return `<div class="card"><label class="row"><span class="grow">Порог аттенданса, %</span>
+          <input type="number" name="threshold" min="0" max="100" value="${state.threshold}"></label></div>
+        <div class="card"><button class="btn" data-a="ics">Добавить пары в Календарь</button>
+          <div class="muted" style="margin-top:6px">Пары на 7 дней вперёд с напоминанием за 15 минут. Повторное добавление может создать дубли.</div></div>
+        <div class="card"><button class="btn secondary" data-a="report">Отчёт для разработчика</button>
+          <div class="muted" style="margin-top:6px">Копирует структуру страниц LMS без твоих данных — пришли его, если что-то показывается неправильно.</div>${rep}</div>
+        <div class="card"><button class="btn secondary" data-a="close">Закрыть панель</button></div>
+        <div class="muted" style="margin:4px">AITU Dashboard ${VERSION}</div>`;
+    }
+
+    function render() {
+      if (!root) return;
+      let body;
+      if (state.settings) body = viewSettings();
+      else if (state.notLoggedIn) {
+        body = `<div class="center">Сессия LMS закончилась.<a class="btn" href="/login/index.php">Войти в LMS</a>
+          <div class="muted" style="margin-top:10px">После входа снова открой иконку AITU.</div></div>`;
+      } else if (!state.data) {
+        body = state.error
+          ? `<div class="center err">Не получилось загрузить: ${esc(state.error)}<br>Проверь интернет или войди в LMS заново.
+             <a class="btn" href="/login/index.php">Войти в LMS</a><button class="btn secondary" data-a="refresh">Повторить</button></div>`
+          : '<div class="center">Загружаю данные из LMS…</div>';
+      } else {
+        body = (state.error ? `<div class="card err">Не удалось обновить: ${esc(state.error)}. Показаны прошлые данные.</div>` : '')
+          + (state.tab === 'today' ? viewToday() : state.tab === 'att' ? viewAttendance() : viewGrades());
+      }
+      const upd = state.loading ? 'обновляю…' : state.data ? `обновлено в ${hhmm(new Date(state.data.updatedAt))}` : '';
+      const tab = (id, label) => `<button data-a="tab" data-id="${id}" class="${state.tab === id && !state.settings ? 'on' : ''}">${label}</button>`;
+      root.innerHTML = `<style>${CSS}</style><div class="app">
+        <header><h1>AITU<small>${upd}</small></h1>
+          <button class="icon" data-a="refresh" aria-label="Обновить">↻</button>
+          <button class="icon" data-a="settings" aria-label="Настройки">⚙</button></header>
+        <main>${body}</main>
+        <nav>${tab('today', 'Сегодня')}${tab('att', 'Аттенданс')}${tab('grades', 'Оценки')}</nav></div>`;
+    }
+
+    window.addEventListener('hashchange', route);
+    window.addEventListener('pageshow', route);
+    route();
+  }
+
+  function shouldRun() {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+    const h = location.hostname;
+    return h === LMS_HOST || (!!window.__AITU_TEST_HOST__ && window.__AITU_TEST_HOST__ === h);
+  }
+
+  // ---------------------------------------------------------------------------
   // Exports / entry
   // ---------------------------------------------------------------------------
 
@@ -484,4 +878,9 @@
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
+
+  if (shouldRun()) {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+    else init();
+  }
 })();

@@ -1,0 +1,79 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { chromium } = require('playwright');
+const { start } = require('./server');
+
+const SCRIPT = fs.readFileSync(path.join(__dirname, '..', '..', 'aitu-dashboard.user.js'), 'utf8');
+const NOW = new Date(2026, 11, 1, 8, 0); // Mon 1 Dec 2026 08:00
+
+async function open(server, hash, { shot } = {}) {
+  const browser = await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: 414, height: 896 }, deviceScaleFactor: shot ? 2 : 1 });
+  await page.clock.setFixedTime(NOW);
+  await page.addInitScript(`window.__AITU_TEST_HOST__ = '127.0.0.1';\n${SCRIPT}`);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  await page.goto(`${base}/my/${hash}`);
+  return { browser, page };
+}
+
+test('dashboard shows today, attendance and grades', async () => {
+  const server = await start();
+  const { browser, page } = await open(server, '#aitu', { shot: true });
+  try {
+    const panel = page.locator('#aitu-root');
+    await panel.getByText('Lecture 1 Intro').waitFor({ timeout: 5000 });
+    assert.ok(await panel.getByText('Algorithms and Data Structures').first().isVisible());
+    assert.ok(await panel.getByText('09:00–10:50').isVisible());
+    if (process.env.SHOT) await page.screenshot({ path: path.join(process.env.SHOT, 'today.png') });
+
+    await panel.getByRole('button', { name: 'Аттенданс' }).click();
+    await panel.getByText('50%').waitFor();
+    assert.ok(await panel.getByText('нет журнала посещаемости').isVisible());
+    if (process.env.SHOT) await page.screenshot({ path: path.join(process.env.SHOT, 'attendance.png') });
+
+    await panel.getByRole('button', { name: 'Оценки' }).click();
+    await panel.getByText('91.20').waitFor();
+    await panel.getByText('Algorithms and Data Structures').click();
+    await panel.getByText('Register Midterm').waitFor();
+    if (process.env.SHOT) await page.screenshot({ path: path.join(process.env.SHOT, 'grades.png') });
+  } finally {
+    await browser.close();
+    server.close();
+  }
+});
+
+test('without #aitu only the floating button is added', async () => {
+  const server = await start();
+  const { browser, page } = await open(server, '');
+  try {
+    await page.locator('#aitu-fab').waitFor({ timeout: 5000 });
+    assert.ok(await page.getByText('Original LMS page').isVisible());
+    assert.equal(await page.locator('#aitu-root').count(), 0);
+    await page.locator('#aitu-fab').click();
+    await page.locator('#aitu-root').getByText('Lecture 1 Intro').waitFor({ timeout: 5000 });
+  } finally {
+    await browser.close();
+    server.close();
+  }
+});
+
+test('logged out shows login prompt', async () => {
+  const server = await start({ loggedIn: false });
+  const browser = await chromium.launch();
+  const page = await browser.newPage();
+  try {
+    // Page itself must load: serve the dashboard from a logged-in server, but data requests hit a logged-out one.
+    await page.addInitScript(`window.__AITU_TEST_HOST__ = '127.0.0.1';\n${SCRIPT}`);
+    await page.route('**/my/', (route, req) => req.resourceType() === 'document'
+      ? route.fulfill({ contentType: 'text/html', body: '<html><body>LMS</body></html>' })
+      : route.continue());
+    await page.goto(`http://127.0.0.1:${server.address().port}/my/#aitu`);
+    await page.locator('#aitu-root').getByText('Войти в LMS').waitFor({ timeout: 5000 });
+  } finally {
+    await browser.close();
+    server.close();
+  }
+});
