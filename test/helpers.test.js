@@ -68,3 +68,18 @@ test('parses numbers', () => {
   assert.equal(lib.parseNumber('2.0'), 2);
   assert.equal(lib.parseNumber(' 100 % '), 100);
 });
+
+test('parses hour-only AM/PM times as shown by AITU LMS', () => {
+  const a = lib.parseSessionDateTime('Mon 14 Dec 2026 10AM - 1PM');
+  assert.deepEqual(hm(a.start), [2026, 12, 14, 10, 0]);
+  assert.deepEqual(hm(a.end), [2026, 12, 14, 13, 0]);
+  const b = lib.parseSessionDateTime('Tue 15 Dec 2026 9AM - 9:50AM');
+  assert.deepEqual(hm(b.start), [2026, 12, 15, 9, 0]);
+  assert.deepEqual(hm(b.end), [2026, 12, 15, 9, 50]);
+  const c = lib.parseSessionDateTime('Sat 12 Dec 2026 12PM');
+  assert.deepEqual(hm(c.start), [2026, 12, 12, 12, 0]);
+  assert.equal(c.end, null);
+  const d = lib.parseSessionDateTime('Wed 9 Dec 2026 4PM - 5:50PM');
+  assert.deepEqual(hm(d.start), [2026, 12, 9, 16, 0]);
+  assert.deepEqual(hm(d.end), [2026, 12, 9, 17, 50]);
+});

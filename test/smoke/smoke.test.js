@@ -167,6 +167,8 @@ test('import link stores schedule; today and attendance use it', async () => {
     await panel.getByRole('button', { name: 'Аттенданс' }).click();
     await panel.getByText('если ходить на всё').waitFor({ timeout: 5000 });
     assert.ok(await panel.getByText(/можно пропустить ещё \d+/).first().isVisible());
+    assert.ok(await panel.getByText(/За 10 недель: \d+ (занятий|ак\. часов)/).first().isVisible());
+    assert.ok(await panel.getByText(/был на \d+, пропустил \d+/).first().isVisible());
     if (process.env.SHOT) await page.screenshot({ path: path.join(process.env.SHOT, 'sched-att.png') });
     // schedule survives reload
     await page.goto(`http://127.0.0.1:${server.address().port}/my/#aitu`);

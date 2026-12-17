@@ -141,3 +141,27 @@ test('today from schedule merges Moodle marks', () => {
   assert.equal(tomorrow[0].courseName, 'Information Security Risk Management & Compliance');
   assert.equal(tomorrow[0].status, null);
 });
+
+test('term stats report totals: past, attended, missed, remaining', () => {
+  const s = lib.decodeSchedule(lib.encodeSchedule(rawSchedule()));
+  const planned = lib.plannedFor(s, 0, 'x');
+  const now = new Date(2026, 11, 17, 12);
+  const sessions = [sess(2026, 11, 7, 11, 2, 2), sess(2026, 11, 8, 14, 1, 2), sess(2026, 11, 14, 11, 0, 2), sess(2026, 11, 15, 14, 2, 2)];
+  const st = lib.termStats(sessions, planned, 70, now, s.termStart, null, s.holidays);
+  assert.equal(st.past, 4);
+  assert.equal(st.attended, 3); // late (1/2) still counts as attended
+  assert.equal(st.absences, 1);
+  assert.equal(st.remaining, 15);
+  assert.equal(st.total, 19);
+});
+
+test('pre-created future Moodle sessions win when there are more of them, holidays excluded', () => {
+  const s = lib.decodeSchedule(lib.encodeSchedule(rawSchedule()));
+  const planned = lib.plannedFor(s, 0, 'x');
+  const now = new Date(2026, 11, 17, 12);
+  const sessions = [sess(2026, 11, 7, 11, 2, 2), sess(2026, 11, 8, 14, 2, 2), sess(2026, 11, 14, 11, 2, 2), sess(2026, 11, 15, 14, 2, 2)];
+  for (let i = 0; i < 20; i++) sessions.push(sess(2026, 11, 18 + i, 9, null, 2)); // Dec 18 .. Jan 6, includes holiday Jan 4
+  sessions.push(sess(2027, 0, 4, 9, null, 2)); // on a holiday → ignored
+  const st = lib.termStats(sessions, planned, 70, now, s.termStart, null, s.holidays);
+  assert.equal(st.remaining, 19); // 20 pre-created minus Jan 4; calendar alone would give 15
+});

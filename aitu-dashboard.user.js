@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AITU Dashboard
 // @namespace    https://github.com/kageninnnnn/aitu-dashboard
-// @version      0.2.0
+// @version      0.3.0
 // @description  Пары на сегодня, аттенданс и оценки из lms.astanait.edu.kz на одном экране
 // @match        https://lms.astanait.edu.kz/*
 // @run-at       document-end
@@ -62,10 +62,14 @@
     const day = Number(dm[1]);
     const year = Number(dm[3]);
     const rest = s.slice(dm.index + dm[0].length);
-    const re = /(\d{1,2})[:.](\d{2})\s*([AaPp]\.?[Mm]\.?)?/g;
+    // "9:00AM", "09:00", and also hour-only "10AM" (AITU's LMS prints times like "10AM - 1PM").
+    const re = /(\d{1,2})(?:[:.](\d{2}))?\s*([AaPp]\.?[Mm]\.?)?/g;
     const times = [];
     let m;
-    while ((m = re.exec(rest)) && times.length < 2) times.push(toHours(m[1], m[2], m[3]));
+    while ((m = re.exec(rest)) && times.length < 2) {
+      if (m[2] === undefined && !m[3]) continue;
+      times.push(toHours(m[1], m[2] || 0, m[3]));
+    }
     const make = (t) => new Date(year, month, day, t ? t[0] : 0, t ? t[1] : 0);
     return { start: make(times[0]), end: times[1] ? make(times[1]) : null };
   }
@@ -495,7 +499,8 @@
     return list;
   }
 
-  function termStats(sessions, planned, thresholdPct, now, termStart, summary) {
+  function termStats(sessions, planned, thresholdPct, now, termStart, summary, holidays) {
+    const off = new Set(holidays || []);
     const taken = sessions.filter((s) => s.taken);
     const P = sum(taken.map((s) => s.points));
     const M = sum(taken.map((s) => (s.maxPoints ?? s.points)));
@@ -506,7 +511,10 @@
     const unit = S > 0 && Math.abs(S - H) < Math.abs(S - E) ? 'hour' : 'class';
     const markedAlready = (p) => taken.some((s) => sameDay(s.start, p.start) && Math.abs(s.start - p.start) < 3 * 3600000);
     const future = planned.filter((p) => p.end > now && !markedAlready(p));
-    const R = unit === 'hour' ? sum(future.map((p) => p.hours)) : future.length;
+    const calendarR = unit === 'hour' ? sum(future.map((p) => p.hours)) : future.length;
+    // Some teachers pre-create every session in Moodle; then Moodle's own count of what is left wins.
+    const moodleR = sessions.filter((s) => !s.taken && s.start > now && !off.has(ymd(s.start))).length;
+    const R = Math.max(calendarR, moodleR);
     const maxes = taken.map((s) => s.maxPoints).filter((x) => x !== null && x !== undefined);
     const anyMax = sessions.map((s) => s.maxPoints).filter((x) => x !== null && x !== undefined);
     const m = maxes.length ? avg(maxes) : anyMax.length ? avg(anyMax) : 1;
@@ -520,7 +528,10 @@
       remaining: R,
       unit,
       absences: taken.filter((s) => s.points === 0).length,
+      attended: taken.filter((s) => s.points > 0).length,
       taken: taken.length,
+      past: taken.length,
+      total: taken.length + R,
     };
   }
 
@@ -614,7 +625,7 @@
   // ---------------------------------------------------------------------------
 
   const LMS_HOST = 'lms.astanait.edu.kz';
-  const VERSION = '0.2.0';
+  const VERSION = '0.3.0';
   const KEY_DATA = 'aitu.dashboard';
   const KEY_CACHE = 'aitu.cache';
   const KEY_THRESHOLD = 'aitu.threshold';
@@ -678,7 +689,8 @@
     .badge { font-size: 12px; padding: 2px 8px; border-radius: 10px; background: #e9e9ef; white-space: nowrap; }
     .lecture { background: #dbeafe; color: #1e40af; } .practice { background: #dcfce7; color: #166534; }
     .lab { background: #fef3c7; color: #92400e; }
-    .pct { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .pct { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; text-align: center; }
+    .pct small { display: block; font-size: 10px; font-weight: 500; line-height: 1.1; }
     .ok { color: #15803d; } .warn { color: #b45309; } .bad { color: #dc2626; }
     .err { color: #dc2626; font-size: 14px; }
     .name { font-weight: 600; overflow-wrap: anywhere; }
@@ -818,6 +830,13 @@
         data.courses.forEach((c) => {
           if (c.attendance && c.attendance.error) report.push(`!! ${c.name.replace(/\S/g, 'a')}: ${c.attendance.error}`);
         });
+        if (state.schedule) {
+          report.push('== schedule match\n' + data.courses.map((c) => {
+            const i = matchCourse(c.name, state.schedule.courses);
+            const n = c.attendance && c.attendance.sessions ? c.attendance.sessions.length : '-';
+            return `${c.name.replace(/[\p{L}]/gu, 'a').replace(/\d/g, '9')} → ${i >= 0 ? state.schedule.courses[i].code : 'НЕТ'} (sessions ${n})`;
+          }).join('\n'));
+        }
       } catch (e) {
         if (e instanceof NotLoggedIn) state.notLoggedIn = true;
         else state.error = e.message || String(e);
@@ -970,15 +989,19 @@
         let st;
         let note;
         let cls;
+        let big = null;
         if (idx >= 0) {
           st = termStats(c.attendance.sessions, plannedFor(sched, idx, c.name), state.threshold, new Date(),
-            sched.termStart, c.attendance.summary);
+            sched.termStart, c.attendance.summary, sched.holidays);
           const unit = st.unit === 'hour' ? 'ак. часов' : 'занятий';
-          note = `сейчас ${st.percent === null ? '—' : st.percent + '%'} · если ходить на всё: ${st.projected === null ? '—' : st.projected + '%'}`;
+          note = `За ${termWeeks(sched)} недель: ${st.total} ${unit}`;
+          note += `<br>Прошло ${st.past}: был на ${st.attended}, пропустил ${st.absences}`;
+          note += `<br>Осталось ${st.remaining}`;
           note += st.remaining
-            ? `<br><b>можно пропустить ещё ${st.allowedMisses} ${unit}</b> из ${st.remaining} оставшихся`
-            : '<br>занятий в триместре больше нет';
-          note += `<br>пропусков: ${st.absences} из ${st.taken}`;
+            ? ` · <b>можно пропустить ещё ${st.allowedMisses}</b>`
+            : ' · занятий больше нет';
+          big = st.remaining ? `${st.allowedMisses}<small>можно<br>пропустить</small>` : null;
+          note += `<br>сейчас ${st.percent === null ? '—' : st.percent + '%'} · итог, если ходить на всё: ${st.projected === null ? '—' : st.projected + '%'}`;
           if (st.projected !== null && st.projected < state.threshold) {
             note += `<br><span class="err">даже если ходить на всё — ниже ${state.threshold}%</span>`;
           }
@@ -991,7 +1014,7 @@
           if (sched) note += '<br>нет в расписании — считаю только по Moodle';
           cls = pctClass(st.percent);
         }
-        const pct = st.percent === null ? '—' : `${st.percent}%`;
+        const pct = big || (st.percent === null ? '—' : `${st.percent}%`);
         let list = '';
         if (state.open[c.id]) {
           list = '<div class="list">' + c.attendance.sessions.map((s) => `<div><span class="time">${dayLabel(s.start)} ${hhmm(s.start)}</span>
